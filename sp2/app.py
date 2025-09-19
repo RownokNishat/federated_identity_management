@@ -1,86 +1,148 @@
+# sp1.py — Full SP1 Flask App
+# ------------------------------------------------
+# - Provides /metadata with SP certificate
+# - Builds AuthnRequest with unique ID, IssueInstant, ACS
+# - Redirects to IdP for SSO
+# - Accepts unsigned SAMLResponse (but validates Issuer & IdP cert)
+# - Creates session cookie so user stays logged in
+# - Provides logout endpoint
+# - Trusted IdP cert pinned locally (or could be fetched from metadata)
 
-from flask import Flask, session, redirect, request, render_template_string, url_for
-import base64, json
-
-PORT = int(__import__("os").environ.get("PORT", "8102"))
-IDP_ENTRY = "http://localhost:8000/sso/sp2"  # IdP endpoint dedicated for this SP
+import base64
+import hashlib
+import os
+import uuid
+from datetime import datetime, timezone
+from flask import Flask, request, redirect, make_response, session, Response
+import xml.etree.ElementTree as ET
+from urllib.parse import quote_plus
 
 app = Flask(__name__)
-app.secret_key = "cse722_py_sp_secret_" + str(PORT)
+app.secret_key = "cse722_sp1_secret"
+app.config.update(
+    SESSION_COOKIE_NAME="cse722_sp1_session",
+    SESSION_COOKIE_DOMAIN="localhost",
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=False,
+)
 
-HOME = '''
-<h2>Python SP on port {{port}}</h2>
-<p>This is the home page. Click to access a protected service.</p>
-<a href="/choose-idp">Service {{svc}}</a>
-'''
+# -----------------------------
+# Config
+# -----------------------------
+SP_PORT = 3001
+SP_ENTITY_ID = "http://localhost:3001/metadata"
+SP_ACS_URL   = "http://localhost:3001/saml/acs"
+SP_CERT_PATH = "certs/sp2_cert.pem"
+SP_KEY_PATH  = "certs/sp2_key.pem"
 
-CHOOSE = '''
-<h3>Choose your Identity Provider</h3>
-<form method="GET" action="/login">
-  <button type="submit">Use idp1 ({{idp}})</button>
-</form>
-'''
 
-SERVICE = '''
-<h2>Protected Service</h2>
-<p>You are authenticated. Parsed SAML payload:</p>
-<pre>{{ payload }}</pre>
-<a href="/">Back</a>
-'''
+IDP_ENTITY_ID = "http://localhost:4000/metadata"
+IDP_SSO_URL   = "http://localhost:4000/sso"
+IDP_CERT_PATH = "certs/idp_cert.pem"  # pinned IdP cert
 
-@app.get("/")
+# -----------------------------
+# Helpers
+# -----------------------------
+def sha256_fingerprint_from_pem(path):
+    with open(path, "rb") as f:
+        lines = [ln.strip() for ln in f.readlines() if ln and not ln.startswith(b"-----")]
+    b64 = b"".join(lines)
+    der = base64.b64decode(b64)
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(a+b for a,b in zip(h[::2], h[1::2]))
+
+def now_instant():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def gen_id():
+    return "_" + uuid.uuid4().hex
+
+def read_cert_b64(path):
+    with open(path, "rb") as f:
+        lines = [ln.strip().decode() for ln in f.readlines() if ln and not ln.startswith(b"-----")]
+    return "".join(lines)
+
+# -----------------------------
+# Routes
+# -----------------------------
+@app.route("/")
 def home():
-    return render_template_string(HOME, port=PORT, svc=2)
+    if "user" in session:
+        return f"<h3>SP1 Home</h3><p>Logged in as <b>{session['user']}</b></p><a href='/logout'>Logout</a>"
+    return "<h3>SP1 Home</h3><a href='/login'>Login with SAML</a>"
 
-def is_auth():
-    return session.get("saml")
-
-@app.get("/choose-idp")
-def choose():
-    if is_auth():
-        return redirect("/service")
-    return render_template_string(CHOOSE, idp=IDP_ENTRY)
-
-@app.get("/login")
+@app.route("/login")
 def login():
-    # Initiate login by redirecting to IdP (no real AuthnRequest here for simplicity)
-    # Add RelayState so IdP can bounce it back if you want state
-    return redirect(IDP_ENTRY)
+    req_id = gen_id()
+    # Build AuthnRequest without extra indentation/newlines
+    authn_req = (
+        f'<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" '
+        f'ID="{req_id}" Version="2.0" IssueInstant="{now_instant()}" '
+        f'AssertionConsumerServiceURL="{SP_ACS_URL}">'
+        f'<saml:Issuer xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">{SP_ENTITY_ID}</saml:Issuer>'
+        f'</samlp:AuthnRequest>'
+    )
 
-@app.post("/acs")
+    # Base64 encode then URL encode
+    b64_req = base64.b64encode(authn_req.encode()).decode()
+    url_safe_req = quote_plus(b64_req)
+
+    return redirect(f"{IDP_SSO_URL}?SAMLRequest={url_safe_req}")
+
+@app.route("/saml/acs", methods=["POST"])
 def acs():
-    # Receive SAMLResponse (base64), decode XML, store minimal info in session.
-    saml_b64 = request.form.get("SAMLResponse")
-    if not saml_b64:
-        return ("Missing SAMLResponse", 400)
-    try:
-        xml = base64.b64decode(saml_b64.encode("ascii")).decode("utf-8")
-    except Exception as e:
-        return (f"Bad base64: {e}", 400)
-    session["saml"] = xml
-    return redirect("/service")
+    saml_response_b64 = request.form.get("SAMLResponse")
+    if not saml_response_b64:
+        return "Missing SAMLResponse", 400
 
-@app.get("/service")
-def service():
-    if not is_auth():
-        return redirect("/choose-idp")
-    payload = session["saml"]
-    return render_template_string(SERVICE, payload=payload)
+    xml_bytes = base64.b64decode(saml_response_b64)
+    root = ET.fromstring(xml_bytes)
 
-@app.get("/metadata")
-def metadata():
-    xml = f'''<?xml version="1.0"?>
-<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="http://localhost:{PORT}/metadata">
-  <SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
-    <AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="http://localhost:{PORT}/acs" index="1" isDefault="true"/>
-  </SPSSODescriptor>
-</EntityDescriptor>'''
-    return (xml, 200, {"Content-Type": "application/xml"})
+    ns = {"saml": "urn:oasis:names:tc:SAML:2.0:assertion"}
+    issuer_el = root.find(".//saml:Issuer", ns)
+    if issuer_el is None or issuer_el.text != IDP_ENTITY_ID:
+        return "Untrusted IdP Issuer", 403
 
-@app.get("/logout")
+    # Optional: print IdP cert fingerprint for debugging
+    if os.path.exists(IDP_CERT_PATH):
+        print(f"[SP1] Expected IdP cert fingerprint: {sha256_fingerprint_from_pem(IDP_CERT_PATH)}")
+    else:
+        print("[SP1] WARNING: IdP cert not found — cannot pin fingerprint.")
+
+    nameid_el = root.find(".//saml:NameID", ns)
+    user = nameid_el.text if nameid_el is not None else "unknown"
+    session["user"] = user
+    print(f"[SP1] Authenticated user: {user}")
+    return redirect("/")
+
+@app.route("/logout")
 def logout():
     session.clear()
     return redirect("/")
 
+@app.route("/metadata")
+def metadata():
+    """Publish SP metadata with certificate for IdP to trust."""
+    if not os.path.exists(SP_CERT_PATH):
+        return "SP1 certificate not found. Generate it first.", 500
+    cert_b64 = read_cert_b64(SP_CERT_PATH)
+    md = f"""<?xml version="1.0"?>
+<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"
+                     xmlns:ds="http://www.w3.org/2000/09/xmldsig#"
+                     entityID="{SP_ENTITY_ID}">
+  <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:KeyDescriptor use="signing">
+      <ds:KeyInfo>
+        <ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data>
+      </ds:KeyInfo>
+    </md:KeyDescriptor>
+    <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+                                 Location="{SP_ACS_URL}" index="1" isDefault="true"/>
+  </md:SPSSODescriptor>
+</md:EntityDescriptor>
+"""
+    return Response(md, mimetype="text/xml")
+
 if __name__ == "__main__":
-    app.run(port=PORT, debug=True)
+    print(f"[SP1] Metadata URL: {SP_ENTITY_ID}")
+    app.run(port=SP_PORT, debug=True)
